@@ -450,8 +450,25 @@ _ASKS_FOR_OPT_OUT_HE_RE = re.compile(
 _HEBREW_CLICK_RE = re.compile(r"(?<!\w)ו?(?:לחצו|לחצי|לחץ\s+(?:כאן|על)|הקליקו|הקליקי|הקלק)(?!\w)")
 
 
+class CrmConfig(BaseModel):
+    """Optional check against the company's own CRM before any email leaves.
+
+    Off by default. When on, Harvey asks the CRM whether the person or their
+    company opted out, and sends only on a clear "not blocked". An opt-out
+    cancels the email; a CRM that cannot answer, or a missing setting, holds
+    it. The key is CRM_APP_TOKEN in .env. See harvey/integrations/crm.py.
+    """
+
+    enabled: bool = False
+    # Where the CRM service is, for example "http://127.0.0.1:8091".
+    base_url: str = ""
+    # The CRM campaign these emails belong to; it names the sending entity.
+    campaign_id: str = ""
+
+
 class ComplianceConfig(BaseModel):
     precleared: PreclearedConfig = PreclearedConfig()
+    crm: CrmConfig = CrmConfig()
     # Added under every cold (sequence) email at send time; never to replies.
     # CAN-SPAM requires a postal address you receive mail at (a street
     # address, PO box or virtual mailbox) and a working way to opt out.
@@ -925,6 +942,8 @@ class EnvConfig(BaseModel):
     m365_tenant_id: str = ""
     # Optional: only used when compliance.precleared.enabled is true.
     precleared_api_key: str = ""
+    # Optional: only used when compliance.crm.enabled is true. This app's own CRM key.
+    crm_app_token: str = ""
 
 
 def _format_validation_error(e: ValidationError) -> str:
@@ -1040,6 +1059,7 @@ def load_env() -> EnvConfig:
         m365_client_id=os.getenv("M365_CLIENT_ID", "").strip(),
         m365_tenant_id=os.getenv("M365_TENANT_ID", "").strip(),
         precleared_api_key=os.getenv("PRECLEARED_API_KEY", "").strip(),
+        crm_app_token=os.getenv("CRM_APP_TOKEN", "").strip(),
     )
     return env
 

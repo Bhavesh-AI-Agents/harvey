@@ -28,6 +28,7 @@ from harvey.gate import autopilot_review, do_not_contact_match, pre_send_check
 from harvey.send_window import in_window, next_send_time, recipient_country, recipient_zone
 from harvey.integrations.instantly import InstantlyClient
 from harvey.integrations.mail_provider import NATIVE_PROVIDERS, get_mail_provider
+from harvey.integrations.crm import CRM_HOLD_PREFIX, CRM_INSTANTLY_REFUSED, CRM_OPTED_OUT, CrmClient
 from harvey.integrations.precleared import PreclearedClient, clear_hold, record_hold
 from harvey.integrations.signature import signature_problem
 from harvey.sending_mode import SIGNATURE_HOLD_PREFIX, sync_sending_mode
@@ -97,6 +98,8 @@ class Sender:
         self.provider = get_mail_provider(config, env)
         # Optional per-recipient compliance check; None unless enabled.
         self.precleared = PreclearedClient.from_config(config, env)
+        # Optional check against the company's own CRM; None unless enabled.
+        self.crm = CrmClient.from_config(config, env)
         # Domains whose check failed since Precleared last answered. Kept
         # across cycles: one new address a cycle failing is still a pattern.
         self._failing_domains: set[str] = set()
@@ -326,6 +329,9 @@ class Sender:
         if self.is_native:
             await self._run_native()
             return
+        if self.crm is not None:
+            logger.warning("Sender: " + CRM_INSTANTLY_REFUSED)
+            return
 
         logger.info("Sender: Checking for campaigns to deploy...")
         draft_campaigns = await self.state.get_campaigns_by_status("draft")
@@ -386,6 +392,11 @@ class Sender:
         # Instantly owns campaign scheduling and has no per-message outbox
         # approval here. Fail closed rather than silently bypass the setting,
         # including retries of an already-created remote campaign.
+        if self.crm is not None:
+            # Instantly sends on its own schedule: the CRM could not be asked
+            # before each email, so nothing is deployed there.
+            logger.warning("Sender: " + CRM_INSTANTLY_REFUSED)
+            return CRM_INSTANTLY_REFUSED
         await sync_sending_mode(self.config, self.state)
         if getattr(self.config.channels.email, "require_approval", True):
             logger.warning(
@@ -873,6 +884,18 @@ class Sender:
             if held:
                 logger.warning(f"Sender: holding email to {item['to_email']} for review: {held}")
                 return "pending_review", (HELD_FOR_REVIEW + "; ".join(held))[:300]
+        if self.crm is not None:
+            # Last, so it is asked only about email that would otherwise go:
+            # has this person or their company opted out in the CRM? An
+            # opt-out cancels. No clear answer holds the email as approved,
+            # to be asked about again next cycle: unknown is not permission.
+            verdict = await self.crm.check(item["to_email"])
+            if verdict.blocked:
+                logger.warning("Sender: the CRM says the recipient opted out; email cancelled.")
+                return "cancelled", CRM_OPTED_OUT
+            if not verdict.allowed:
+                logger.warning(f"Sender: CRM check not made ({verdict.reason}); email held.")
+                return "approved", (CRM_HOLD_PREFIX + verdict.reason)[:300]
         return None
 
     async def _drain_due(self):

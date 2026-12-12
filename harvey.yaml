@@ -139,6 +139,15 @@ compliance:
     # Harvey also tells Precleared the recipient's country when the company's
     # location makes it certain, and the company's and person's names when
     # it has them (see docs/precleared.md).
+  # Optional: ask your own CRM before every email (cold and reply) whether the
+  # person or their company opted out. Only a clear "not blocked" sends; an
+  # opt-out cancels the email; a CRM that cannot answer holds it. Needs
+  # CRM_APP_TOKEN in .env. Native providers only: Instantly is not used while
+  # this is on. See docs/crm.md.
+  crm:
+    enabled: false
+    base_url: ""                # e.g. "http://127.0.0.1:8091"
+    campaign_id: ""             # the CRM campaign these emails belong to
 
 # Optional: your own rules for the emails Harvey drafts (length, structure,
 # what to say about the product, links, subject lines, sign-off), as a
