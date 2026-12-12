@@ -148,6 +148,8 @@ compliance:
     enabled: false
     base_url: ""                # e.g. "http://127.0.0.1:8091"
     campaign_id: ""             # the CRM campaign these emails belong to
+    send_planned_steps: false   # true: also send the email steps the CRM campaign planned
+    approver: ""                # your name in the CRM, recorded when you approve a planned email
 
 # Optional: your own rules for the emails Harvey drafts (length, structure,
 # what to say about the product, links, subject lines, sign-off), as a

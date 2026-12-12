@@ -9,6 +9,14 @@ minor versions can still change behaviour.
 
 ### Added
 
+- **Send the emails your CRM campaign planned (optional).** With
+  `compliance.crm.send_planned_steps: true`, Harvey reads the campaign's
+  planned email steps from the CRM, writes one email per step from the step's
+  angle and queues it for review. Just before it leaves, Harvey claims the
+  step from the CRM and sends only on a clear yes; afterwards it reports the
+  send, and later a reply or an unsubscribe, and keeps reporting until the
+  CRM has it. No email or reply text is sent to the CRM. Off by default. See
+  `docs/crm.md`.
 - **Ask your own CRM before every email (optional).** With
   `compliance.crm.enabled: true`, Harvey asks a CRM service whether the person
   or their company has opted out before any email leaves, cold or reply. Only

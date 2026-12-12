@@ -642,6 +642,18 @@ class Sender:
             except Exception as e:
                 logger.error(f"Sender: staging '{campaign.name}' failed: {e}")
 
+        if self.crm is not None and self.crm.send_planned_steps:
+            # The CRM campaign's planned email steps, each written as one
+            # email and queued for review. A failure here queues nothing.
+            try:
+                from harvey.agents.crm_channel import pull_steps
+                from harvey.agents.writer import Writer
+                writer = Writer(self.brain, self.state, self.config, self.env)
+                await pull_steps(self.state, self.crm, writer._write_personal_email,
+                                 provider_name=self.provider.name)
+            except Exception as e:
+                logger.error(f"Sender: reading the CRM's planned emails failed: {type(e).__name__}")
+
         await self._drain_due()
 
     def _render(self, text: str, prospect) -> str:
@@ -898,8 +910,92 @@ class Sender:
                 return "approved", (CRM_HOLD_PREFIX + verdict.reason)[:300]
         return None
 
+    async def _crm_report(self, item: dict, body: dict) -> None:
+        """Tell the CRM what happened to a claimed step. A report the CRM did
+        not take is kept on the email and sent again by _crm_flush."""
+        import json
+        await self.state.update_outbox_item(item["id"], crm_report="due:" + json.dumps(body))
+        if self.crm is not None and await self.crm.report(item["crm_step_id"], body):
+            await self.state.update_outbox_item(item["id"], crm_report="done")
+        else:
+            logger.warning("Sender: the CRM did not take a step result; it will be sent again.")
+
+    async def _crm_flush(self) -> None:
+        """Send again every step result the CRM has not taken yet."""
+        if self.crm is None:
+            return
+        import json
+        from harvey.agents.crm_channel import flush_crm_touches
+        await flush_crm_touches(self.state, self.crm)
+        for item in await self.state.outbox_crm_reports_due():
+            try:
+                body = json.loads(item["crm_report"][4:])
+            except ValueError:
+                continue
+            if await self.crm.report(item["crm_step_id"], body):
+                await self.state.update_outbox_item(item["id"], crm_report="done")
+            else:
+                return  # the CRM is not answering: try the rest next cycle
+        # An email that ended here unsent (rejected, cancelled by a reply or
+        # an opt-out, failed a check) leaves its step open in the CRM, and
+        # the campaign would wait on it for ever. Close the step there.
+        for item in await self.state.outbox_crm_unsent_closed():
+            claim = await self.crm.claim(item["crm_step_id"])
+            if claim.ok:
+                await self.state.update_outbox_item(item["id"], crm_claim_id=claim.claim_id)
+                await self._crm_report(item, {"claim_id": claim.claim_id, "outcome": "failed",
+                                              "fail_reason": "harvey_" + item["status"]})
+            elif claim.cancel:
+                await self.state.update_outbox_item(item["id"], crm_report="done")
+            elif claim.reason == "the CRM could not be reached":
+                return
+
+    async def _crm_claim(self, item: dict) -> tuple[str, dict] | None:
+        """For an email that is a planned CRM step: claim the step, the last
+        thing before the send. None means the CRM said yes and the claim is
+        stored on the email. Otherwise (status, fields) to write back: the
+        email is cancelled when the step will never go, and waits as approved
+        for anything else. Without a clear yes nothing is sent."""
+        step_id = item["crm_step_id"]
+        if self.crm is None:
+            return "approved", {"error": CRM_HOLD_PREFIX + "the CRM setting is off"}
+        claim = await self.crm.claim(step_id)
+        if not claim.ok and claim.status == "proposed":
+            # The CRM wants a person's approval. One given here, where the
+            # real email is shown, is recorded there; autopilot's is not one.
+            if item.get("approved_by") == "you" and await self.crm.approve_in_app(step_id):
+                claim = await self.crm.claim(step_id)
+            else:
+                return "approved", {"error": (CRM_HOLD_PREFIX + "the CRM step needs a person's approval")[:300]}
+        if claim.ok:
+            if claim.email != (item["to_email"] or "").strip().lower():
+                # The CRM now holds another address for this person: the
+                # approved email was written for the old one.
+                await self.state.update_outbox_item(item["id"], crm_claim_id=claim.claim_id)
+                await self._crm_report(item, {"claim_id": claim.claim_id, "outcome": "failed",
+                                              "fail_reason": "recipient_changed"})
+                return "cancelled", {"error": "CRM: the person's address changed after this email was written"}
+            await self.state.update_outbox_item(item["id"], crm_claim_id=claim.claim_id)
+            item["crm_claim_id"] = claim.claim_id
+            return None
+        if claim.cancel:
+            logger.warning(f"Sender: the CRM refused a planned email for good ({claim.reason}); cancelled.")
+            return "cancelled", {"error": ("CRM: " + claim.reason)[:300]}
+        logger.warning(f"Sender: the CRM did not allow a planned email now ({claim.reason}); held.")
+        fields = {"error": (CRM_HOLD_PREFIX + claim.reason)[:300]}
+        if claim.due_at:
+            try:
+                later = datetime.fromisoformat(claim.due_at.replace("Z", "+00:00"))
+                if later.tzinfo is not None:
+                    later = later.astimezone(timezone.utc).replace(tzinfo=None)
+                fields["send_at"] = later.isoformat()
+            except ValueError:
+                pass
+        return "approved", fields
+
     async def _drain_due(self):
         """Send due, approved outbox items through the provider."""
+        await self._crm_flush()
         if self.precleared is None:
             # Check switched off: cold email no longer waits on it, so a
             # hold recorded while it was on must not stay on Today.
@@ -1135,6 +1231,14 @@ class Sender:
                     item["id"], status=blocked[0], error=blocked[1])
                 continue
 
+            if item.get("crm_step_id"):
+                # A planned step of a CRM campaign: the CRM's yes, asked for
+                # now, is the last thing before the send.
+                refused = await self._crm_claim(item)
+                if refused:
+                    await self.state.update_outbox_item(item["id"], status=refused[0], **refused[1])
+                    continue
+
             body = self._outgoing_body(item, boxes.get(from_address))
             try:
                 result = await self.provider.send_email(
@@ -1155,6 +1259,9 @@ class Sender:
                 # The logo broke after this drain checked it, and the provider
                 # refused before sending: this email waits, like the others.
                 await self.state.update_outbox_item(item["id"], status="approved")
+                if item.get("crm_step_id") and self.crm is not None:
+                    await self.crm.release(item["crm_step_id"], item.get("crm_claim_id", ""),
+                                           "the email signature could not be used")
                 await self.state.note_sends_held(SIGNATURE_HOLD_PREFIX + result.error[10:].strip())
                 logger.warning(f"Sender: {result.error} — outbox is holding.")
                 break
@@ -1162,6 +1269,9 @@ class Sender:
                 await self.state.update_outbox_item(
                     item["id"], status="failed", error=result.error[:300]
                 )
+                if item.get("crm_step_id"):
+                    await self._crm_report(item, {"claim_id": item.get("crm_claim_id", ""),
+                                                  "outcome": "failed", "fail_reason": "send_failed"})
                 continue
 
             sent += 1
@@ -1179,6 +1289,14 @@ class Sender:
                 message_id=result.message_id, thread_ref=result.thread_ref, **note,
                 **({"from_address": from_address} if from_address else {}),
             )
+            if item.get("crm_step_id"):
+                # The CRM writes the touch itself from this. No message text.
+                await self._crm_report(item, {
+                    "claim_id": item.get("crm_claim_id", ""), "outcome": "done",
+                    "touch": {"kind": "harvey_email",
+                              "at": datetime.now(timezone.utc).isoformat(),
+                              "detail": {"message_id": result.message_id or ""}},
+                })
             if prospect.status in ("new", "queued"):
                 await self.state.update_prospect_status(prospect.id, "contacted")
 
