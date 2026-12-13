@@ -9,6 +9,14 @@ minor versions can still change behaviour.
 
 ### Added
 
+- **Ask your own CRM before every email (optional).** With
+  `compliance.crm.enabled: true`, Harvey asks a CRM service whether the person
+  or their company has opted out before any email leaves, cold or reply. Only
+  a clear "not blocked" sends. An opt-out cancels the email; a CRM that cannot
+  be reached, answers with an error, or a missing setting holds it as approved
+  and Harvey asks again next cycle. Instantly is not used while the check is
+  on, because Harvey could not ask before each email. Off by default; with it
+  off nothing changes. See `docs/crm.md`.
 - **Send from several mailboxes.** With Gmail or Google Workspace, add
   sending mailboxes on the dashboard (Settings > Sending mailboxes): enter the
   address, the sender's name and a daily limit, and sign in with Google in the
