@@ -464,6 +464,12 @@ class CrmConfig(BaseModel):
     base_url: str = ""
     # The CRM campaign these emails belong to; it names the sending entity.
     campaign_id: str = ""
+    # Read the campaign's planned email steps from the CRM and send each as
+    # one email (see docs/crm.md). Off: Harvey only asks about opt-outs.
+    send_planned_steps: bool = False
+    # The name the CRM knows you by (lowercase letters, digits, - and _).
+    # Recorded there when you approve a planned email in Harvey's Outbox.
+    approver: str = ""
 
 
 class ComplianceConfig(BaseModel):

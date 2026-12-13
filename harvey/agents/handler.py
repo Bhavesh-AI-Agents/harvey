@@ -527,6 +527,8 @@ class Handler:
         self.config = config
         self.instantly = InstantlyClient(env.instantly_api_key)
         self.provider = get_mail_provider(config, env)
+        from harvey.integrations.crm import CrmClient
+        self.crm = CrmClient.from_config(config, env)   # None unless compliance.crm is on
         self.skills = ""
         self.last_read_problem = ""   # why the last mailbox read failed, for the heartbeat
 
@@ -760,6 +762,16 @@ class Handler:
         else:
             intent = await self._classify_intent(reply_text, prospect)
         logger.info(f"Handler: Intent for {lead_email}: {intent}")
+        if self.crm is not None:
+            # They answered an email planned by the CRM campaign: the CRM is
+            # told (the fact only, never their words), so it stops the other
+            # channels too. Queued first, so a CRM that is down loses nothing.
+            try:
+                from harvey.agents.crm_channel import flush_crm_touches, queue_crm_reply
+                if await queue_crm_reply(self.state, prospect, intent, reply_uuid):
+                    await flush_crm_touches(self.state, self.crm)
+            except Exception as e:
+                logger.warning(f"Handler: noting the reply for the CRM failed: {type(e).__name__}")
         if intent not in NO_COMPANY_STOP_INTENTS:
             await self._stop_colleagues(prospect)
 

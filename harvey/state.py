@@ -584,6 +584,27 @@ MIGRATIONS: list[str] = [
     ALTER TABLE prospects ADD COLUMN details_json TEXT DEFAULT '';
     ALTER TABLE salesql_candidates ADD COLUMN raw_json TEXT DEFAULT '';
     """,
+    # ── v20: an email that is one planned step of a CRM campaign ──
+    """
+    -- Empty for every other email. crm_step_id is the CRM's step; one step
+    -- is one email, so it is unique. crm_claim_id is the CRM's yes for this
+    -- send. crm_report is what Harvey still owes the CRM: '' nothing,
+    -- 'due:<json>' a result to send (again), 'done' the CRM has it.
+    ALTER TABLE outbox ADD COLUMN crm_step_id TEXT DEFAULT '';
+    ALTER TABLE outbox ADD COLUMN crm_claim_id TEXT DEFAULT '';
+    ALTER TABLE outbox ADD COLUMN crm_report TEXT DEFAULT '';
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_outbox_crm_step
+        ON outbox(crm_step_id) WHERE crm_step_id != '';
+    -- Facts Harvey owes the CRM (a reply to a planned email), kept until
+    -- the CRM has them. No message text: the step, the time, opt-out or not.
+    CREATE TABLE IF NOT EXISTS crm_outbox (
+        id TEXT PRIMARY KEY,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        payload TEXT NOT NULL,
+        status TEXT DEFAULT 'pending',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
 ]
 
 BRAIN_PROVIDERS = ("claude", "codex", "command")
@@ -1324,7 +1345,85 @@ class StateManager:
     _OUTBOX_COLUMNS = frozenset({
         "status", "error", "message_id", "thread_ref", "sent_at",
         "subject", "body", "send_at", "provider", "from_address",
+        "crm_claim_id", "crm_report",
     })
+
+    # ── Emails that are planned steps of a CRM campaign (agents/crm_channel.py) ──
+
+    async def outbox_has_crm_step(self, step_id: str) -> bool:
+        async with self._connect() as db:
+            async with db.execute(
+                    "SELECT 1 FROM outbox WHERE crm_step_id = ? LIMIT 1", (step_id,)) as cursor:
+                return await cursor.fetchone() is not None
+
+    async def set_outbox_crm_step(self, item_id: str, step_id: str) -> bool:
+        """Tie a queued email to its CRM step. False when another email
+        already holds that step (the double-send guard)."""
+        async with self._connect() as db:
+            try:
+                await db.execute("UPDATE outbox SET crm_step_id = ? WHERE id = ?", (step_id, item_id))
+            except aiosqlite.IntegrityError:
+                return False
+            await db.commit()
+            return True
+
+    async def next_crm_step_number(self, campaign_key: str, prospect_id: str) -> int:
+        async with self._connect() as db:
+            async with db.execute(
+                    "SELECT COALESCE(MAX(step), 0) FROM outbox WHERE campaign_id = ? AND prospect_id = ?",
+                    (campaign_key, prospect_id)) as cursor:
+                row = await cursor.fetchone()
+                return int(row[0]) + 1
+
+    async def last_sent_crm_step(self, prospect_id: str) -> str:
+        """The CRM step of the latest planned email sent to this person, or ""."""
+        async with self._connect() as db:
+            async with db.execute(
+                    "SELECT crm_step_id FROM outbox WHERE prospect_id = ? AND crm_step_id != '' "
+                    "AND status = 'sent' ORDER BY sent_at DESC LIMIT 1", (prospect_id,)) as cursor:
+                row = await cursor.fetchone()
+                return row[0] if row else ""
+
+    async def queue_crm_fact(self, idempotency_key: str, payload: dict) -> bool:
+        """False when this fact is already queued (or was sent)."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "INSERT OR IGNORE INTO crm_outbox (id, idempotency_key, payload) VALUES (?, ?, ?)",
+                (_new_id(), idempotency_key, json.dumps(payload)))
+            await db.commit()
+            return cursor.rowcount > 0
+
+    async def crm_facts_pending(self, limit: int = 50) -> list[dict]:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                    "SELECT * FROM crm_outbox WHERE status = 'pending' ORDER BY created_at ASC LIMIT ?",
+                    (int(limit),)) as cursor:
+                return [dict(r) for r in await cursor.fetchall()]
+
+    async def set_crm_fact_status(self, fact_id: str, status: str) -> None:
+        async with self._connect() as db:
+            await db.execute("UPDATE crm_outbox SET status = ? WHERE id = ?", (status, fact_id))
+            await db.commit()
+
+    async def outbox_crm_unsent_closed(self, limit: int = 10) -> list[dict]:
+        """Planned CRM emails that ended here without being sent and without
+        a claim, which the CRM has not been told about yet."""
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                    "SELECT * FROM outbox WHERE crm_step_id != '' AND crm_report = '' "
+                    "AND crm_claim_id = '' AND status IN ('cancelled', 'failed', 'rejected') "
+                    "ORDER BY updated_at ASC LIMIT ?", (int(limit),)) as cursor:
+                return [dict(r) for r in await cursor.fetchall()]
+
+    async def outbox_crm_reports_due(self, limit: int = 50) -> list[dict]:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                    "SELECT * FROM outbox WHERE crm_report LIKE 'due:%' ORDER BY updated_at ASC LIMIT ?",
+                    (int(limit),)) as cursor:
+                return [dict(r) for r in await cursor.fetchall()]
 
     # ── Several sending mailboxes (harvey/mailboxes.py) ──
 
